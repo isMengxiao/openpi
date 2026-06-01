@@ -11,6 +11,8 @@
 #   FULL_FINETUNE=true bash run_finetune_pi05_4gpu.sh   # full finetune (needs 4 GPUs)
 #   CUDA_VISIBLE_DEVICES=0,1,3,4 FULL_FINETUNE=true bash run_finetune_pi05_4gpu.sh
 #   EXP_NAME=my_run WANDB_ENABLED=true bash run_finetune_pi05_4gpu.sh
+#   LEROBOT_DATASET_PATH=/data/lerobot/mxzhang/libero_all FULL_FINETUNE=true bash run_finetune_pi05_4gpu.sh
+#   NUM_TRAIN_STEPS=50000 FULL_FINETUNE=true bash run_finetune_pi05_4gpu.sh
 #   CONVERT_DATA=true bash run_finetune_pi05_4gpu.sh
 #   BATCH_SIZE=8 bash run_finetune_pi05_4gpu.sh
 #
@@ -45,9 +47,11 @@ FULL_FINETUNE="${FULL_FINETUNE:-false}"
 if [[ "$FULL_FINETUNE" == "true" ]]; then
   BASE_CONFIG_NAME="${BASE_CONFIG_NAME:-pi05_libero}"
   BATCH_SIZE="${BATCH_SIZE:-16}"
+  NUM_TRAIN_STEPS="${NUM_TRAIN_STEPS:-50000}"
 else
   BASE_CONFIG_NAME="${BASE_CONFIG_NAME:-pi05_libero_lora}"
   BATCH_SIZE="${BATCH_SIZE:-32}"
+  NUM_TRAIN_STEPS="${NUM_TRAIN_STEPS:-30000}"
 fi
 
 # Optional proxy (uncomment if needed)
@@ -66,6 +70,26 @@ CHECKPOINT_BASE_DIR="${CHECKPOINT_BASE_DIR:-$REPO_ROOT/openpi-assets/checkpoints
 ASSETS_BASE_DIR="${ASSETS_BASE_DIR:-$REPO_ROOT/openpi-assets/assets}"
 LEROBOT_HOME="${LEROBOT_HOME:-$REPO_ROOT/openpi-assets/lerobot}"
 LEROBOT_REPO_ID="${LEROBOT_REPO_ID:-mxzhang/libero_goal_modified}"
+LEROBOT_DATASET_PATH="${LEROBOT_DATASET_PATH:-}"
+
+if [[ -n "$LEROBOT_DATASET_PATH" ]]; then
+  if [[ "$LEROBOT_DATASET_PATH" != /* ]]; then
+    LEROBOT_DATASET_PATH="$REPO_ROOT/$LEROBOT_DATASET_PATH"
+  fi
+  LEROBOT_DATASET_PATH="$(python3 -c "import pathlib; print(pathlib.Path('$LEROBOT_DATASET_PATH').resolve())")"
+  if [[ ! -d "$LEROBOT_DATASET_PATH" ]]; then
+    echo "[ERROR] LEROBOT_DATASET_PATH does not exist: $LEROBOT_DATASET_PATH"
+    exit 1
+  fi
+
+  if [[ "$LEROBOT_DATASET_PATH" == "$LEROBOT_HOME/"* ]]; then
+    LEROBOT_REPO_ID="${LEROBOT_DATASET_PATH#$LEROBOT_HOME/}"
+  else
+    # Fallback: infer [home]/[org]/[dataset] from the last two path parts.
+    LEROBOT_HOME="$(dirname "$(dirname "$LEROBOT_DATASET_PATH")")"
+    LEROBOT_REPO_ID="$(basename "$(dirname "$LEROBOT_DATASET_PATH")")/$(basename "$LEROBOT_DATASET_PATH")"
+  fi
+fi
 export HF_LEROBOT_HOME="$LEROBOT_HOME"
 LEROBOT_DATASET_DIR="$LEROBOT_HOME/$LEROBOT_REPO_ID"
 
@@ -120,6 +144,7 @@ echo "[INFO] LeRobot dataset:            $LEROBOT_DATASET_DIR"
 echo "[INFO] BASE_CONFIG_NAME:           $BASE_CONFIG_NAME"
 echo "[INFO] EXP_NAME:                   $EXP_NAME"
 echo "[INFO] BATCH_SIZE:                 $BATCH_SIZE"
+echo "[INFO] NUM_TRAIN_STEPS:            $NUM_TRAIN_STEPS"
 echo "[INFO] DISABLE_EMA:                $DISABLE_EMA"
 echo "[INFO] NUM_WORKERS:                $NUM_WORKERS"
 echo "[INFO] WANDB_ENABLED:              $WANDB_ENABLED"
@@ -194,6 +219,7 @@ uv run python scripts/finetune_pi05_libero_goal_modified.py \
   --args.assets-base-dir "$ASSETS_BASE_DIR" \
   --args.sibling-alias-name "$ALIAS_NAME" \
   --args.batch-size "$BATCH_SIZE" \
+  --args.num-train-steps "$NUM_TRAIN_STEPS" \
   --args.fsdp-devices "$FSDP_DEVICES" \
   --args.num-workers "$NUM_WORKERS" \
   --args.overwrite \
