@@ -3,6 +3,11 @@ assets/
 checkpoints/
 data/
 wandb/
+openpi-assets/
+logs/
+
+# Large local archives.
+*.zip
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

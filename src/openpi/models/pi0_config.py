@@ -31,6 +31,23 @@ class Pi0Config(_model.BaseModelConfig):
     pi05: bool = False
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
+    # Enable the Pi0.5 + LDP MVP path.
+    enable_ldp_mvp: bool = False
+    # Geometric bottleneck dims.
+    geo_bottleneck_dim: int = 256
+    geo_bottleneck_hidden_dim: int = 512
+    # Dynamics and regularization dims.
+    ldp_hidden_dim: int = 512
+    sigreg_proj_dim: int = 128
+    sigreg_num_projections: int = 4
+    # Joint loss weights.
+    loss_alpha_invariant: float = 0.1
+    loss_beta_dynamics: float = 0.1
+    loss_lambda_sigreg: float = 0.01
+    # Default inference correction behavior. Can be overridden at policy runtime.
+    inference_correction_steps: int = 0
+    inference_correction_eta: float = 0.1
+    inference_correction_clip: float = 1.0
 
     def __post_init__(self):
         if self.max_token_len is None:

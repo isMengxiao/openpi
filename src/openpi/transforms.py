@@ -192,6 +192,69 @@ class ResizeImages(DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
+class BuildLDPImageBranches(DataTransformFn):
+    """Build paired color-aug and next-image branches for LDP MVP."""
+
+    brightness: float = 0.4
+    contrast: float = 0.4
+    saturation: float = 0.5
+    grayscale_prob: float = 0.2
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if "image" not in data:
+            raise ValueError("BuildLDPImageBranches requires the `image` key.")
+
+        aug_images = {k: self._color_aug(v) for k, v in data["image"].items()}
+        # Some datasets may provide an explicit next frame branch; fallback to current frame.
+        next_images = data.get("next_image", data["image"])
+        return {**data, "ldp_aug_image": aug_images, "ldp_next_image": next_images}
+
+    def _color_aug(self, image: np.ndarray) -> np.ndarray:
+        image = np.asarray(image)
+        original_dtype = image.dtype
+
+        if np.issubdtype(original_dtype, np.integer):
+            x = image.astype(np.float32) / 255.0
+            output_mode = "uint8"
+        else:
+            x = image.astype(np.float32)
+            if np.min(x) < 0.0:
+                x = (x + 1.0) / 2.0
+                output_mode = "minus1_1"
+            elif np.max(x) > 1.0:
+                x = x / 255.0
+                output_mode = "float255"
+            else:
+                output_mode = "float01"
+
+        # Brightness jitter.
+        b = np.random.uniform(max(0.0, 1.0 - self.brightness), 1.0 + self.brightness)
+        x = x * b
+
+        # Contrast jitter around per-image mean.
+        c = np.random.uniform(max(0.0, 1.0 - self.contrast), 1.0 + self.contrast)
+        mean = np.mean(x, axis=(0, 1), keepdims=True)
+        x = (x - mean) * c + mean
+
+        # Saturation jitter around grayscale channel.
+        s = np.random.uniform(max(0.0, 1.0 - self.saturation), 1.0 + self.saturation)
+        gray = np.mean(x, axis=-1, keepdims=True)
+        x = (x - gray) * s + gray
+
+        if np.random.uniform(0.0, 1.0) < self.grayscale_prob:
+            x = np.repeat(gray, x.shape[-1], axis=-1)
+
+        x = np.clip(x, 0.0, 1.0)
+        if output_mode == "uint8":
+            return (x * 255.0).astype(np.uint8)
+        if output_mode == "minus1_1":
+            return (x * 2.0 - 1.0).astype(np.float32)
+        if output_mode == "float255":
+            return (x * 255.0).astype(np.float32)
+        return x.astype(np.float32)
+
+
+@dataclasses.dataclass(frozen=True)
 class SubsampleActions(DataTransformFn):
     stride: int
 

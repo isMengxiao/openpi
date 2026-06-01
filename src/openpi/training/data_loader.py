@@ -19,6 +19,28 @@ import openpi.transforms as _transforms
 T_co = TypeVar("T_co", covariant=True)
 
 
+def _apply_lerobot_datasets_compat_patch() -> None:
+    """Patch torch.stack for datasets>=4.x, which returns Column instead of lists."""
+    if getattr(lerobot_dataset, "_OPENPI_DATASETS_COMPAT_PATCHED", False):
+        return
+
+    original_stack = torch.stack
+
+    def _compat_stack(tensors, *args, **kwargs):
+        if type(tensors).__name__ == "Column":
+            return torch.tensor(np.asarray(tensors))
+        return original_stack(tensors, *args, **kwargs)
+
+    # Apply globally so LeRobotDataset.__getitem__ and DataLoader workers are covered.
+    torch.stack = _compat_stack
+    lerobot_dataset.torch.stack = _compat_stack
+
+    lerobot_dataset._OPENPI_DATASETS_COMPAT_PATCHED = True
+
+
+_apply_lerobot_datasets_compat_patch()
+
+
 class Dataset(Protocol[T_co]):
     """Interface for a dataset with random access."""
 

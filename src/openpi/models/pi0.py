@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from typing_extensions import override
 
 from openpi.models import model as _model
+from openpi.models import ldp_modules
 from openpi.models import pi0_config
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
@@ -67,6 +68,13 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.enable_ldp_mvp = config.enable_ldp_mvp
+        self.loss_alpha_invariant = config.loss_alpha_invariant
+        self.loss_beta_dynamics = config.loss_beta_dynamics
+        self.loss_lambda_sigreg = config.loss_lambda_sigreg
+        self.inference_correction_steps = config.inference_correction_steps
+        self.inference_correction_eta = config.inference_correction_eta
+        self.inference_correction_clip = config.inference_correction_clip
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -98,6 +106,23 @@ class Pi0(_model.BaseModel):
             self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
             self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
         self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
+        if self.enable_ldp_mvp:
+            self.geo_bottleneck = ldp_modules.GeometricBottleneck(
+                in_dim=paligemma_config.width,
+                hidden_dim=config.geo_bottleneck_hidden_dim,
+                out_dim=config.geo_bottleneck_dim,
+                rngs=rngs,
+            )
+            self.ldp_dynamics = ldp_modules.LDPDynamicsModel(
+                geo_dim=config.geo_bottleneck_dim,
+                state_dim=config.action_dim,
+                action_horizon=config.action_horizon,
+                action_dim=config.action_dim,
+                hidden_dim=config.ldp_hidden_dim,
+                rngs=rngs,
+            )
+            self.sigreg_proj_dim = config.sigreg_proj_dim
+            self.sigreg_num_projections = config.sigreg_num_projections
 
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
@@ -189,7 +214,24 @@ class Pi0(_model.BaseModel):
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
-        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
+        total_loss, _ = self.compute_loss_with_aux(rng, observation, actions, train=train)
+        return total_loss
+
+    @at.typecheck
+    def _embed_image_tokens(
+        self, images: dict[str, at.Float[at.Array, "b h w c"]]
+    ) -> at.Float[at.Array, "b n d"]:
+        tokens = []
+        for name in images:
+            image_tokens, _ = self.PaliGemma.img(images[name], train=False)
+            tokens.append(image_tokens)
+        return jnp.concatenate(tokens, axis=1)
+
+    @at.typecheck
+    def compute_loss_with_aux(
+        self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
+    ) -> tuple[at.Float[at.Array, "*b ah"], dict[str, at.Float[at.Array, ""]]]:
+        preprocess_rng, noise_rng, time_rng, sigreg_rng = jax.random.split(rng, 4)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
         batch_shape = actions.shape[:-2]
@@ -210,8 +252,58 @@ class Pi0(_model.BaseModel):
             [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions, adarms_cond=[None, adarms_cond]
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+        # [B, AH]
+        vla_chunk_loss = jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        if not self.enable_ldp_mvp:
+            return vla_chunk_loss, {"loss_vla": jnp.mean(vla_chunk_loss)}
+
+        # [B, N, D_v] from current images.
+        image_tokens = self._embed_image_tokens(observation.images)
+        # [B, N, G] geometric latent tokens.
+        z_geo = self.geo_bottleneck(image_tokens)
+
+        aug_images = observation.ldp_aug_images or observation.images
+        next_images = observation.ldp_next_images or observation.images
+        # [B, N, G] from color-aug branch.
+        z_geo_aug = self.geo_bottleneck(self._embed_image_tokens(aug_images))
+        # [B, N, G] from next-frame branch.
+        z_geo_next_tokens = self.geo_bottleneck(self._embed_image_tokens(next_images))
+        # [B, G] stop-gradient target.
+        z_geo_next_gt = jax.lax.stop_gradient(self.ldp_dynamics.pool_geometry(z_geo_next_tokens))
+        # [B, G] dynamics prediction.
+        z_geo_next_pred = self.ldp_dynamics.predict_next_latent(z_geo, observation.state, actions)
+
+        # [B]
+        invariant = ldp_modules.invariant_loss(z_geo, z_geo_aug)
+        # [B]
+        dynamics = ldp_modules.dynamics_loss(z_geo_next_pred, z_geo_next_gt)
+        # [B] (energy head trained to approximate dynamics error for current action sequence)
+        energy_pred = self.ldp_dynamics.compute_implicit_energy(z_geo, observation.state, actions)
+        energy_reg = jnp.square(energy_pred - jax.lax.stop_gradient(dynamics))
+        dynamics = dynamics + 0.1 * energy_reg
+        # scalar
+        sigreg = ldp_modules.sigreg_loss(
+            sigreg_rng,
+            z_geo_next_pred,
+            proj_dim=self.sigreg_proj_dim,
+            num_projections=self.sigreg_num_projections,
+        )
+
+        total_chunk_loss = (
+            vla_chunk_loss
+            + self.loss_alpha_invariant * invariant[:, None]
+            + self.loss_beta_dynamics * dynamics[:, None]
+            + self.loss_lambda_sigreg * sigreg
+        )
+        aux = {
+            "loss_vla": jnp.mean(vla_chunk_loss),
+            "loss_invariant": jnp.mean(invariant),
+            "loss_dynamics": jnp.mean(dynamics),
+            "loss_sigreg": sigreg,
+            "loss_energy_reg": jnp.mean(energy_reg),
+        }
+        return total_chunk_loss, aux
 
     @override
     def sample_actions(
@@ -221,6 +313,9 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        correction_steps: int | None = None,
+        correction_eta: float | None = None,
+        correction_clip: float | None = None,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -276,4 +371,27 @@ class Pi0(_model.BaseModel):
             return time >= -dt / 2
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
-        return x_0
+
+        if not self.enable_ldp_mvp:
+            return x_0
+
+        steps = self.inference_correction_steps if correction_steps is None else correction_steps
+        if steps <= 0:
+            return x_0
+
+        eta = self.inference_correction_eta if correction_eta is None else correction_eta
+        clip_bound = self.inference_correction_clip if correction_clip is None else correction_clip
+
+        # [B, N, D_v] -> [B, N, G]
+        z_geo = self.geo_bottleneck(self._embed_image_tokens(observation.images))
+        corrected = x_0
+        for _ in range(steps):
+            def _energy_fn(action_seq):
+                # energy shape [B], optimize mean energy for correction.
+                return jnp.mean(self.ldp_dynamics.compute_implicit_energy(z_geo, observation.state, action_seq))
+
+            grad_a = jax.grad(_energy_fn)(corrected)
+            corrected = corrected - eta * grad_a
+            corrected = jnp.clip(corrected, -clip_bound, clip_bound)
+
+        return jax.lax.stop_gradient(corrected)

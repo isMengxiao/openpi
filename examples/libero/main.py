@@ -3,6 +3,7 @@ import dataclasses
 import logging
 import math
 import pathlib
+from typing import Literal
 
 import imageio
 from libero.libero import benchmark
@@ -27,6 +28,7 @@ class Args:
     port: int = 8000
     resize_size: int = 224
     replan_steps: int = 5
+    inference_mode: Literal["standard", "corrected"] = "standard"
 
     #################################################################################################################
     # LIBERO environment-specific parameters
@@ -54,6 +56,7 @@ def eval_libero(args: Args) -> None:
     task_suite = benchmark_dict[args.task_suite_name]()
     num_tasks_in_suite = task_suite.n_tasks
     logging.info(f"Task suite: {args.task_suite_name}")
+    logging.info("Inference mode: %s", args.inference_mode)
 
     pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
 
@@ -74,6 +77,10 @@ def eval_libero(args: Args) -> None:
 
     # Start evaluation
     total_episodes, total_successes = 0, 0
+    total_action_norm = 0.0
+    total_action_steps = 0
+    total_policy_ms = 0.0
+    total_policy_calls = 0
     for task_id in tqdm.tqdm(range(num_tasks_in_suite)):
         # Get task
         task = task_suite.get_task(task_id)
@@ -141,13 +148,20 @@ def eval_libero(args: Args) -> None:
                         }
 
                         # Query model to get action
-                        action_chunk = client.infer(element)["actions"]
+                        policy_output = client.infer(element)
+                        action_chunk = policy_output["actions"]
+                        policy_timing = policy_output.get("policy_timing", {})
+                        if "infer_ms" in policy_timing:
+                            total_policy_ms += float(policy_timing["infer_ms"])
+                        total_policy_calls += 1
                         assert (
                             len(action_chunk) >= args.replan_steps
                         ), f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
                         action_plan.extend(action_chunk[: args.replan_steps])
 
                     action = action_plan.popleft()
+                    total_action_norm += float(np.linalg.norm(action))
+                    total_action_steps += 1
 
                     # Execute action in environment
                     obs, reward, done, info = env.step(action.tolist())
@@ -168,7 +182,7 @@ def eval_libero(args: Args) -> None:
             suffix = "success" if done else "failure"
             task_segment = task_description.replace(" ", "_")
             imageio.mimwrite(
-                pathlib.Path(args.video_out_path) / f"rollout_{task_segment}_{suffix}.mp4",
+                pathlib.Path(args.video_out_path) / f"rollout_{args.inference_mode}_{task_segment}_{suffix}.mp4",
                 [np.asarray(x) for x in replay_images],
                 fps=10,
             )
@@ -184,6 +198,10 @@ def eval_libero(args: Args) -> None:
 
     logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
     logging.info(f"Total episodes: {total_episodes}")
+    if total_policy_calls > 0:
+        logging.info("Avg policy infer time (ms): %.3f", total_policy_ms / float(total_policy_calls))
+    if total_action_steps > 0:
+        logging.info("Avg action L2 norm per env step: %.6f", total_action_norm / float(total_action_steps))
 
 
 def _get_libero_env(task, resolution, seed):

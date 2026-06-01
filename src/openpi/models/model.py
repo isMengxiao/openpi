@@ -93,6 +93,10 @@ class Observation(Generic[ArrayT]):
     image_masks: dict[str, at.Bool[ArrayT, "*b"]]
     # Low-dimensional robot state.
     state: at.Float[ArrayT, "*b s"]
+    # Optional paired color-augmentation branch for LDP-style invariant training.
+    ldp_aug_images: dict[str, at.Float[ArrayT, "*b h w c"]] | None = None
+    # Optional next-frame image branch for latent dynamics supervision.
+    ldp_next_images: dict[str, at.Float[ArrayT, "*b h w c"]] | None = None
 
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
@@ -112,16 +116,29 @@ class Observation(Generic[ArrayT]):
         # Ensure that tokenized_prompt and tokenized_prompt_mask are provided together.
         if ("tokenized_prompt" in data) != ("tokenized_prompt_mask" in data):
             raise ValueError("tokenized_prompt and tokenized_prompt_mask must be provided together.")
-        # If images are uint8, convert them to [-1, 1] float32.
-        for key in data["image"]:
-            if data["image"][key].dtype == np.uint8:
-                data["image"][key] = data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
-            elif hasattr(data["image"][key], "dtype") and data["image"][key].dtype == torch.uint8:
-                data["image"][key] = data["image"][key].to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+
+        def _convert_image_dict(images: dict[str, ArrayT] | None) -> dict[str, ArrayT] | None:
+            if images is None:
+                return None
+            converted = {}
+            for key, image in images.items():
+                if image.dtype == np.uint8:
+                    converted[key] = image.astype(np.float32) / 255.0 * 2.0 - 1.0
+                elif hasattr(image, "dtype") and image.dtype == torch.uint8:
+                    converted[key] = image.to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+                else:
+                    converted[key] = image
+            return converted
+
+        images = _convert_image_dict(data["image"])
+        ldp_aug_images = _convert_image_dict(data.get("ldp_aug_image"))
+        ldp_next_images = _convert_image_dict(data.get("ldp_next_image"))
         return cls(
-            images=data["image"],
+            images=images,
             image_masks=data["image_mask"],
             state=data["state"],
+            ldp_aug_images=ldp_aug_images,
+            ldp_next_images=ldp_next_images,
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
@@ -133,6 +150,12 @@ class Observation(Generic[ArrayT]):
         result = dataclasses.asdict(self)
         result["image"] = result.pop("images")
         result["image_mask"] = result.pop("image_masks")
+        ldp_aug_images = result.pop("ldp_aug_images")
+        ldp_next_images = result.pop("ldp_next_images")
+        if ldp_aug_images is not None:
+            result["ldp_aug_image"] = ldp_aug_images
+        if ldp_next_images is not None:
+            result["ldp_next_image"] = ldp_next_images
         return result
 
 
@@ -158,35 +181,47 @@ def preprocess_observation(
 
     batch_shape = observation.state.shape[:-1]
 
-    out_images = {}
-    for key in image_keys:
-        image = observation.images[key]
-        if image.shape[1:3] != image_resolution:
-            logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
-            image = image_tools.resize_with_pad(image, *image_resolution)
+    def _preprocess_image_dict(
+        images: dict[str, at.Float[ArrayT, "*b h w c"]] | None, *, apply_train_aug: bool
+    ) -> dict[str, at.Float[ArrayT, "*b h w c"]] | None:
+        if images is None:
+            return None
 
-        if train:
-            # Convert from [-1, 1] to [0, 1] for augmax.
-            image = image / 2.0 + 0.5
+        out = {}
+        for key in image_keys:
+            image = images[key]
+            if image.shape[1:3] != image_resolution:
+                logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
+                image = image_tools.resize_with_pad(image, *image_resolution)
 
-            transforms = []
-            if "wrist" not in key:
-                height, width = image.shape[1:3]
+            if apply_train_aug:
+                # Convert from [-1, 1] to [0, 1] for augmax.
+                image = image / 2.0 + 0.5
+
+                transforms = []
+                if "wrist" not in key:
+                    height, width = image.shape[1:3]
+                    transforms += [
+                        augmax.RandomCrop(int(width * 0.95), int(height * 0.95)),
+                        augmax.Resize(width, height),
+                        augmax.Rotate((-5, 5)),
+                    ]
                 transforms += [
-                    augmax.RandomCrop(int(width * 0.95), int(height * 0.95)),
-                    augmax.Resize(width, height),
-                    augmax.Rotate((-5, 5)),
+                    augmax.ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5),
                 ]
-            transforms += [
-                augmax.ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5),
-            ]
-            sub_rngs = jax.random.split(rng, image.shape[0])
-            image = jax.vmap(augmax.Chain(*transforms))(sub_rngs, image)
+                sub_rngs = jax.random.split(rng, image.shape[0])
+                image = jax.vmap(augmax.Chain(*transforms))(sub_rngs, image)
 
-            # Back to [-1, 1].
-            image = image * 2.0 - 1.0
+                # Back to [-1, 1].
+                image = image * 2.0 - 1.0
 
-        out_images[key] = image
+            out[key] = image
+        return out
+
+    out_images = _preprocess_image_dict(observation.images, apply_train_aug=train)
+    # LDP branches are already explicit training targets and should not be randomly perturbed here.
+    out_ldp_aug_images = _preprocess_image_dict(observation.ldp_aug_images, apply_train_aug=False)
+    out_ldp_next_images = _preprocess_image_dict(observation.ldp_next_images, apply_train_aug=False)
 
     # obtain mask
     out_masks = {}
@@ -201,6 +236,8 @@ def preprocess_observation(
         images=out_images,
         image_masks=out_masks,
         state=observation.state,
+        ldp_aug_images=out_ldp_aug_images,
+        ldp_next_images=out_ldp_next_images,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
         token_ar_mask=observation.token_ar_mask,

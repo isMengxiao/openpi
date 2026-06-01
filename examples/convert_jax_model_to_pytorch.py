@@ -30,6 +30,7 @@ import json
 import os
 import pathlib
 import shutil
+import dataclasses
 from typing import Literal
 
 from flax.nnx import traversals
@@ -45,6 +46,66 @@ import openpi.models.pi0_config
 import openpi.models_pytorch.pi0_pytorch
 from openpi.training import utils
 import openpi.training.config as _config
+
+
+def _infer_dataset_version_dir(dataset_path: str) -> pathlib.Path:
+    """Infer TFDS version dir from dataset path."""
+    base = pathlib.Path(dataset_path).expanduser().resolve()
+    if not base.exists():
+        raise FileNotFoundError(f"Dataset path does not exist: {base}")
+
+    # If caller already passes a version folder (contains features.json), use it directly.
+    features_json = base / "features.json"
+    if features_json.exists():
+        return base
+
+    # Otherwise, pick a direct child that contains features.json.
+    candidates = [child for child in base.iterdir() if child.is_dir() and (child / "features.json").exists()]
+    if not candidates:
+        raise FileNotFoundError(
+            f"Could not find features.json under dataset path {base}. "
+            "Pass either the version folder (e.g. .../libero_goal_no_noops/1.0.0) "
+            "or the dataset root containing a version subfolder."
+        )
+    if len(candidates) > 1:
+        candidates = sorted(candidates)
+        print(f"Found multiple dataset versions. Using latest lexicographically: {candidates[-1]}")
+    return sorted(candidates)[-1]
+
+
+def _extract_tensor_dim(features: dict, key_chain: list[str]) -> int:
+    """Extract 1D tensor dim from TFDS features.json by nested key path."""
+    node = features["featuresDict"]["features"]["steps"]["sequence"]["feature"]["featuresDict"]["features"]
+    for key in key_chain:
+        node = node[key]["featuresDict"]["features"] if key == "observation" else node[key]
+    dims = node["tensor"]["shape"]["dimensions"]
+    if len(dims) != 1:
+        raise ValueError(f"Expected 1D tensor for {'/'.join(key_chain)}, got dimensions={dims}")
+    return int(dims[0])
+
+
+def _infer_dims_from_dataset(dataset_path: str, *, state_source: Literal["state", "joint_state"]) -> tuple[int, int]:
+    """Infer (action_dim, state_dim) from TFDS features metadata."""
+    version_dir = _infer_dataset_version_dir(dataset_path)
+    features_path = version_dir / "features.json"
+    with open(features_path, "r") as f:
+        features = json.load(f)
+
+    action_dim = _extract_tensor_dim(features, ["action"])
+    state_dim = _extract_tensor_dim(features, ["observation", state_source])
+    return action_dim, state_dim
+
+
+def _resolve_checkpoint_params_dir(checkpoint_dir: str) -> str:
+    """Accept checkpoint root or params dir and return params dir path."""
+    ckpt = pathlib.Path(checkpoint_dir).expanduser()
+    params_dir = ckpt if ckpt.name == "params" else ckpt / "params"
+    if not params_dir.exists():
+        raise FileNotFoundError(
+            f"Could not find params directory at {params_dir}. "
+            "Pass either a checkpoint root containing `params/` or the `params` directory itself."
+        )
+    return str(params_dir)
 
 
 def slice_paligemma_state_dict(state_dict, config):
@@ -398,9 +459,7 @@ def slice_initial_orbax_checkpoint(checkpoint_dir: str, restore_precision: str |
     This respects dtype conversions that occur during model restore.
     """
     # Use repository restore utility to load a pure dict of params (value suffix removed)
-    params = openpi.models.model.restore_params(
-        f"{checkpoint_dir}/params/", restore_type=np.ndarray, dtype=restore_precision
-    )
+    params = openpi.models.model.restore_params(checkpoint_dir, restore_type=np.ndarray, dtype=restore_precision)
 
     return {"paligemma_params": traversals.flatten_mapping(params["PaliGemma"], sep="/"), "projection_params": params}
 
@@ -415,7 +474,8 @@ def load_jax_model_and_print_keys(checkpoint_dir: str):
     checkpoint_dir = os.path.abspath(checkpoint_dir) if not checkpoint_dir.startswith("gs://") else checkpoint_dir
     # Initialize checkpointer
     checkpointer = ocp.PyTreeCheckpointer()
-    metadata = checkpointer.metadata(f"{checkpoint_dir}/params")
+    params_dir = _resolve_checkpoint_params_dir(checkpoint_dir)
+    metadata = checkpointer.metadata(params_dir)
     print(utils.array_tree_to_info(metadata))
 
 
@@ -434,8 +494,9 @@ def convert_pi0_checkpoint(
     print(f"Converting PI0 checkpoint from {checkpoint_dir} to {output_path}")
     print(f"Model config: {model_config}")
 
-    # Break down orbax ckpts by restoring via JAX to respect dtype
-    initial_params = slice_initial_orbax_checkpoint(checkpoint_dir=checkpoint_dir, restore_precision="float32")
+    # Break down orbax ckpts by restoring via JAX to respect dtype.
+    params_dir = _resolve_checkpoint_params_dir(checkpoint_dir)
+    initial_params = slice_initial_orbax_checkpoint(checkpoint_dir=params_dir, restore_precision="float32")
 
     # Process projection params
     if model_config.pi05:
@@ -560,6 +621,9 @@ def main(
     config_name: str,
     output_path: str | None = None,
     precision: Literal["float32", "bfloat16", "float16"] = "bfloat16",
+    dataset_path: str | None = None,
+    dataset_state_source: Literal["state", "joint_state"] = "state",
+    auto_override_action_dim: bool = True,
     *,
     inspect_only: bool = False,
 ):
@@ -574,6 +638,20 @@ def main(
     model_config = _config.get_config(config_name).model
     if not isinstance(model_config, openpi.models.pi0_config.Pi0Config):
         raise ValueError(f"Config {config_name} is not a Pi0Config")
+
+    # Optional dataset-aware adaptation. Useful for custom LIBERO-like datasets.
+    if dataset_path is not None and auto_override_action_dim:
+        action_dim, state_dim = _infer_dims_from_dataset(dataset_path, state_source=dataset_state_source)
+        if action_dim != model_config.action_dim:
+            print(
+                f"Overriding action_dim from config ({model_config.action_dim}) "
+                f"to dataset action_dim ({action_dim})"
+            )
+            model_config = dataclasses.replace(model_config, action_dim=action_dim)
+        else:
+            print(f"Dataset action_dim ({action_dim}) matches config action_dim.")
+        print(f"Dataset {dataset_state_source} dim detected as {state_dim}.")
+
     if inspect_only:
         load_jax_model_and_print_keys(checkpoint_dir)
     else:
